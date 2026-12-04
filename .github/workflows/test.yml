@@ -1,0 +1,19 @@
+name: Retry until brazilSouth
+on: workflow_dispatch
+
+jobs:
+  run-in-brazil:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check runner location
+        id: check
+        run: |
+          echo "Current location: $RUNNER_LOCATION"
+          if [ "$RUNNER_LOCATION" != "brazilsouth" ]; then
+            echo "Not brazilSouth. Failing to trigger retry..."
+            exit 1
+          fi
+          echo "✅ brazilSouth で実行中"
+
+      - name: Your actual job
+        run: echo "Run your workload here"
