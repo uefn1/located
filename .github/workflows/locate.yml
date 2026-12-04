@@ -1,31 +1,49 @@
-name: Record runner region (history + aggregate)
+name: Collect runner regions (chain)
 
 on:
   workflow_dispatch:
+    inputs:
+      max_runs:
+        description: 'Max chain length'
+        required: false
+        default: '50'
   repository_dispatch:
-    types: [record-region]   # pushトリガーにしない（無限ループ防止）
+    types: [collect-region]
 
 permissions:
-  contents: write
+  contents: write   # 記録のコミット＆push、repository_dispatch の発行
+  actions: write    # 自分のキャンセル
 
 concurrency:
-  group: record-runner-region
-  cancel-in-progress: false  # 直列化して集計の競合を防ぐ
+  group: collect-runner-regions
+  cancel-in-progress: false  # 記録の競合を防ぐため直列化
 
 jobs:
-  record:
+  collect:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - name: Append history and update aggregate
+      # --- 連鎖位置の決定 ---
+      - name: Determine chain position
+        id: meta
+        run: |
+          COUNT="${{ github.event.client_payload.count }}"
+          MAX="${{ github.event.client_payload.max_runs }}"
+          if [ -z "$COUNT" ]; then COUNT=1; fi
+          if [ -z "$MAX" ]; then MAX="${{ github.event.inputs.max_runs }}"; fi
+          if [ -z "$MAX" ]; then MAX=50; fi
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "max=$MAX" >> "$GITHUB_OUTPUT"
+          echo "next=$((COUNT+1))" >> "$GITHUB_OUTPUT"
+          echo "Chain position: $COUNT / $MAX"
+
+      # --- リージョンを記録（履歴＋集計） ---
+      - name: Record region
         env:
           LOCATION: ${{ env.RUNNER_LOCATION }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          JOB: ${{ github.job }}
         run: |
           set -euo pipefail
           BASE=.github/runner-regions
@@ -35,33 +53,30 @@ jobs:
 
           TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LOC="${LOCATION:-unknown}"
-          IS_BR="$( [ "$LOC" = "brazilsouth" ] && echo true || echo false )"
 
           HIST_HEADER='timestamp,run_id,run_attempt,job,location,is_brazil,runner_name,runner_os,runner_arch,ref,sha,event'
           ALL_HEADER='location,count,last_seen'
 
-          # --- 履歴CSVの初期化 ---
           [ -f "$HIST" ] || echo "$HIST_HEADER" > "$HIST"
           [ -f "$ALL"  ] || echo "$ALL_HEADER"  > "$ALL"
 
-          # --- 履歴に1行追記（jqで安全にCSV化） ---
+          # 履歴に1行追記（is_brazil 列は互換性のため false 固定）
           ROW="$(jq -nr \
             --arg ts "$TS" \
-            --arg run_id "$RUN_ID" \
-            --arg run_attempt "$RUN_ATTEMPT" \
-            --arg job "$JOB" \
+            --arg run_id "${{ github.run_id }}" \
+            --arg run_attempt "${{ github.run_attempt }}" \
+            --arg job "${{ github.job }}" \
             --arg location "$LOC" \
-            --arg is_brazil "$IS_BR" \
             --arg runner_name "${{ runner.name }}" \
             --arg runner_os "${{ runner.os }}" \
             --arg runner_arch "${{ runner.arch }}" \
             --arg ref "${{ github.ref }}" \
             --arg sha "${{ github.sha }}" \
             --arg event "${{ github.event_name }}" \
-            '[$ts,$run_id,$run_attempt,$job,$location,($is_brazil=="true"),$runner_name,$runner_os,$runner_arch,$ref,$sha,$event] | @csv')"
+            '[$ts,$run_id,$run_attempt,$job,$location,false,$runner_name,$runner_os,$runner_arch,$ref,$sha,$event] | @csv')"
           echo "$ROW" >> "$HIST"
 
-          # --- 集計CSVを更新（該当locationのcountを+1、last_seenを更新） ---
+          # 集計CSVをインクリメント更新
           awk -F',' -v loc="$LOC" -v ts="$TS" '
             BEGIN { OFS=","; found=0 }
             NR==1 { print "location,count,last_seen"; next }
@@ -73,40 +88,70 @@ jobs:
             }
             END { if (!found) print loc, 1, ts }
           ' "$ALL" > "$ALL.tmp"
-
-          # ヘッダーを保持しつつlocationでソート
           { head -n1 "$ALL.tmp"; tail -n +2 "$ALL.tmp" | sort; } > "$ALL"
           rm -f "$ALL.tmp"
 
-      - name: Commit and push (with retry)
+      # --- 記録をコミット＆push ---
+      - name: Commit and push records
         env:
           BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add .github/runner-regions
           if git diff --cached --quiet; then
             echo "No changes to commit"
             exit 0
           fi
-          git commit -m "chore: record runner region run=${GITHUB_RUN_ID} attempt=${GITHUB_RUN_ATTEMPT}"
-
+          git commit -m "chore: record runner region run=${GITHUB_RUN_ID} loc=${RUNNER_LOCATION:-unknown} pos=${{ steps.meta.outputs.count }}"
           for i in 1 2 3; do
             if git push origin "HEAD:${BRANCH}"; then
-              echo "pushed (attempt $i)"
               exit 0
             fi
-            echo "push failed, rebasing and retrying ($i)..."
             git fetch origin "$BRANCH"
             git rebase "origin/${BRANCH}" || {
-              # 競合時はリモート版を採用（次回実行時に集計し直される）
               git checkout --theirs .github/runner-regions/all.csv || true
               git checkout --theirs .github/runner-regions/all-with-date.csv || true
               git add .github/runner-regions
               git rebase --continue || git rebase --skip
             }
           done
-          echo "push failed after retries" >&2
           exit 1
+
+      # --- 次の実行を起動してから自分をキャンセル（常時） ---
+      - name: Trigger next run and cancel self
+        if: steps.meta.outputs.count < steps.meta.outputs.max
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          NEXT: ${{ steps.meta.outputs.next }}
+          MAX: ${{ steps.meta.outputs.max }}
+        run: |
+          set -euo pipefail
+
+          # 次の実行を repository_dispatch でキューに投入
+          PAYLOAD="$(jq -nc \
+            --argjson count "$NEXT" \
+            --argjson max "$MAX" \
+            '{event_type:"collect-region", client_payload:{count:$count, max_runs:$max}}')"
+          echo "Triggering next run (position ${NEXT} / ${MAX})..."
+          gh api --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${REPO}/dispatches" \
+            --input - <<< "$PAYLOAD"
+
+          # 現在の実行をキャンセル（通常 cancel が効かない場合は force-cancel）
+          echo "Cancelling current run ${RUN_ID}..."
+          gh api --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${REPO}/actions/runs/${RUN_ID}/cancel" || \
+          gh api --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${REPO}/actions/runs/${RUN_ID}/force-cancel" || true
+
+      # --- 上限に達したら停止 ---
+      - name: Chain complete
+        if: steps.meta.outputs.count >= steps.meta.outputs.max
+        run: echo "Chain reached max runs (${{ steps.meta.outputs.max }}). Stopping."
