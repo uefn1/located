@@ -1,0 +1,2 @@
+timestamp,run_id,run_attempt,job,location,is_brazil,runner_name,runner_os,runner_arch,ref,sha,event
+"2026-12-04T04:16:03Z","47265276797","1","record","unknown",false,"GitHub Actions 1000013131","Linux","X64","refs/heads/main","e016de7e5ee467ba5844f0bc49a72c671d9babbe99e7f956d9e3adff5887ae56","workflow_dispatch"
