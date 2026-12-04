@@ -3246,3 +3246,4 @@ timestamp,run_id,run_attempt,job,location,is_brazil,runner_name,runner_os,runner
 "2026-12-04T16:23:46Z","47375421522","1","collect","country:US",false,"GitHub Actions 1000016400","Linux","X64","refs/heads/main","d386a8f0e5c8cb5c1ee7d9440fe5357a123a9c14dfcbbd9f513ae5918f9b59bd","repository_dispatch"
 "2026-12-04T16:24:00Z","47375469271","1","collect","country:US",false,"GitHub Actions 1000016401","Linux","X64","refs/heads/main","b6eb983b4a4b716ee180bfdaf08e845b313c95245e4390274b6e6c185e4bbe33","repository_dispatch"
 "2026-12-04T16:24:14Z","47375508666","1","collect","country:US",false,"GitHub Actions 1000016402","Linux","X64","refs/heads/main","d3da0f84e8a5d1e1548fcf1e3d2cf1550ba121ca18bdf05376d4a4d0cbbdbfa3","repository_dispatch"
+"2026-12-04T16:24:29Z","47375558177","1","collect","country:CA",false,"GitHub Actions 1000016403","Linux","X64","refs/heads/main","7232a4c58837e90e1c6b14a38ae142df8d3ad6ebf1492cde2fb2cbc9b55d95f1","repository_dispatch"
