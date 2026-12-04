@@ -1,4 +1,4 @@
-name: Collect runner regions (endless chain)
+name: Collect runner regions (endless chain + egress country fallback)
 
 on:
   workflow_dispatch:
@@ -21,10 +21,55 @@ jobs:
         with:
           fetch-depth: 0
 
-      # --- リージョンを記録（履歴＋集計） ---
-      - name: Record region
+      # ============================================================
+      # 1) リージョン解決
+      #    RUNNER_LOCATION が空ならイーグレスIPの国コードにフォールバック
+      # ============================================================
+      - name: Resolve runner region
+        id: region
         env:
           LOCATION: ${{ env.RUNNER_LOCATION }}
+        run: |
+          set -euo pipefail
+          LOC="${LOCATION:-}"
+
+          if [ -n "$LOC" ]; then
+            echo "RUNNER_LOCATION is set: $LOC"
+          else
+            echo "RUNNER_LOCATION is empty. Falling back to egress country..."
+
+            # --- フォールバック1: ipconfig.io ---
+            COUNTRY="$(curl -fsS --max-time 8 https://ipconfig.io/json \
+              | jq -r '.country_iso // empty' 2>/dev/null || true)"
+            if [ -z "$COUNTRY" ]; then
+              # --- フォールバック2: ifconfig.co ---
+              echo "ipconfig.io failed or returned empty. Trying ifconfig.co..."
+              COUNTRY="$(curl -fsS --max-time 8 https://ifconfig.co/json \
+                | jq -r '.country_iso // empty' 2>/dev/null || true)"
+            fi
+            if [ -z "$COUNTRY" ]; then
+              # --- フォールバック3: ipapi.co ---
+              echo "ifconfig.co failed or returned empty. Trying ipapi.co..."
+              COUNTRY="$(curl -fsS --max-time 8 https://ipapi.co/json/ \
+                | jq -r '.country_code // empty' 2>/dev/null || true)"
+            fi
+
+            if [ -n "$COUNTRY" ]; then
+              LOC="country:${COUNTRY}"
+            else
+              LOC="unknown"
+            fi
+          fi
+
+          echo "Resolved location: $LOC"
+          echo "location=$LOC" >> "$GITHUB_OUTPUT"
+
+      # ============================================================
+      # 2) 記録（履歴 all-with-date.csv ＋ 集計 all.csv）
+      # ============================================================
+      - name: Record region
+        env:
+          LOCATION: ${{ steps.region.outputs.location }}
         run: |
           set -euo pipefail
           BASE=.github/runner-regions
@@ -41,7 +86,7 @@ jobs:
           [ -f "$HIST" ] || echo "$HIST_HEADER" > "$HIST"
           [ -f "$ALL"  ] || echo "$ALL_HEADER"  > "$ALL"
 
-          # 履歴に1行追記（is_brazil 列は互換性のため false 固定）
+          # 履歴に1行追記（is_brazil は互換性のため false 固定）
           ROW="$(jq -nr \
             --arg ts "$TS" \
             --arg run_id "${{ github.run_id }}" \
@@ -72,7 +117,9 @@ jobs:
           { head -n1 "$ALL.tmp"; tail -n +2 "$ALL.tmp" | sort; } > "$ALL"
           rm -f "$ALL.tmp"
 
-      # --- 記録をコミット＆push ---
+      # ============================================================
+      # 3) 記録をコミット＆push（SHA-256リポジトリ対応済み）
+      # ============================================================
       - name: Commit and push records
         env:
           BRANCH: ${{ github.ref_name }}
@@ -85,7 +132,7 @@ jobs:
             echo "No changes to commit"
             exit 0
           fi
-          git commit -m "chore: record runner region run=${GITHUB_RUN_ID} loc=${RUNNER_LOCATION:-unknown}"
+          git commit -m "chore: record runner region run=${GITHUB_RUN_ID} loc=${{ steps.region.outputs.location }}"
           for i in 1 2 3; do
             if git push origin "HEAD:${BRANCH}"; then
               exit 0
@@ -100,7 +147,9 @@ jobs:
           done
           exit 1
 
-      # --- 常に次の実行を起動してから自分をキャンセル ---
+      # ============================================================
+      # 4) 常に次の実行を起動してから自分をキャンセル
+      # ============================================================
       - name: Trigger next run and cancel self
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -109,7 +158,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 次の実行を repository_dispatch でキューに投入
           echo "Triggering next run..."
           gh api \
             --method POST \
@@ -117,7 +165,6 @@ jobs:
             "repos/${REPO}/dispatches" \
             -f event_type=collect-region
 
-          # 現在の実行をキャンセル（通常 cancel が効かない場合は force-cancel）
           echo "Cancelling current run ${RUN_ID}..."
           gh api --method POST \
             -H "Accept: application/vnd.github+json" \
